@@ -155,10 +155,21 @@ from praisonaiagents.session.store import DefaultSessionStore
 
 logger = logging.getLogger(__name__)
 _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
+_HOOK_SESSION_ID = re.compile(r"hook-[0-9a-f]{64}")
 
 
 from .unicode_utils import safe_error_message, safe_log_message, extract_root_cause_from_error
 from .supervisor import ChannelState, ChannelSupervisor
+
+
+async def _hook_worker(fn: Callable, *args: Any) -> Any:
+    """Keep the session lock until a non-cancellable sync operation finishes."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 class _UnknownSessionAgent(ValueError):
@@ -2929,12 +2940,32 @@ class WebSocketGateway:
             ):
                 return JSONResponse({"ok": True, "skipped": "event"})
 
+            # Keep the authenticated caller with a deferred/coalesced turn.
+            # Hook-specific and signature-only credentials belong to the
+            # configured hook, not an operator named by a request header.
+            operator = None
+            if (
+                hook.action == "agent" and not hook.deliver_only
+                and not hook.auth and not signature_only
+                and (self.config.has_scope_policy or _trust_operator_header(request))
+            ):
+                from dataclasses import replace
+
+                agent_id = hook.agent or next(iter(self._agents), None)
+                allowed = self.config.resolve_agents(_extract_request_token(request))
+                if allowed is not None and agent_id not in allowed:
+                    return JSONResponse({"error": "agent unavailable"}, status_code=403)
+                operator = _resolve_operator_identity(request)
+                hook = replace(hook, agent=agent_id, metadata={**hook.metadata, "_operator": operator})
+
             # Atomically reserve the idempotency key. ``_hook_reserve`` rejects
             # keys already recorded *or* currently in flight, so concurrent
             # identical deliveries are deduplicated even though recording is
             # deferred until after a successful run (which lets webhook senders
             # retry transient failures).
             idem = hook.resolve_idempotency_key(payload)
+            if operator:
+                idem = hashlib.sha256(f"{operator}\0{idem}".encode()).hexdigest()
             if not self._hook_reserve(idem):
                 return JSONResponse({"ok": True, "deduplicated": True})
 
@@ -2943,6 +2974,8 @@ class WebSocketGateway:
             # delivery is recorded as accepted so a sender retry stays deduped.
             group = hook.resolve_coalesce_key(payload)
             if group is not None:
+                if operator:
+                    group = f"{operator}\0{group}"
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
                     self._hook_release(idem)
@@ -2958,6 +2991,9 @@ class WebSocketGateway:
 
             try:
                 result = await self._run_hook(hook, payload)
+            except asyncio.CancelledError:
+                self._hook_release(idem)
+                raise
             except Exception as e:  # noqa: BLE001
                 self._hook_release(idem)
                 logger.error("Hook '%s' execution error: %s", path, e)
@@ -2968,9 +3004,10 @@ class WebSocketGateway:
             ok = result.get("ok", False)
             if ok:
                 self._hook_record(idem)
+                status = 200
             else:
                 self._hook_release(idem)
-            status = 200 if ok else 500
+                status = 422 if result.get("client_error") else 500
             return JSONResponse(result, status_code=status)
 
         async def webhooks_handler(request) -> "JSONResponse":
@@ -5247,8 +5284,17 @@ class WebSocketGateway:
         return "Started processing."
 
     @staticmethod
+    def _agent_entrypoint(agent: Any) -> Any:
+        for name in ("arun", "achat"):
+            fn = getattr(agent, name, None)
+            if asyncio.iscoroutinefunction(fn):
+                return fn
+        return getattr(agent, "chat", None)
+
+    @staticmethod
     async def _dispatch_agent_turn(
-        agent: Any, content: str, interrupt: Any = None, on_complete: Any = None
+        agent: Any, content: str, interrupt: Any = None, on_complete: Any = None,
+        *, session_id: Optional[str] = None,
     ) -> Any:
         """Execute a single agent turn.
 
@@ -5310,28 +5356,29 @@ class WebSocketGateway:
                 agent.interrupt_controller = interrupt
             return {}
 
-        async def _call_async(fn: Any) -> Any:
-            result = await fn(content, **_kwargs_for(fn))
+        fn = WebSocketGateway._agent_entrypoint(agent)
+        kwargs = _kwargs_for(fn)
+        if session_id is not None:
+            kwargs["session_id"] = session_id
+        if asyncio.iscoroutinefunction(fn):
+            result = await fn(content, **kwargs)
             # No ``await`` between the turn completing and the snapshot: the
             # single-threaded loop cannot run another turn in between.
             _snapshot()
             return result
 
-        for _name in ("arun", "achat"):
-            _fn = getattr(agent, _name, None)
-            if _fn is not None and asyncio.iscoroutinefunction(_fn):
-                return await _call_async(_fn)
-
         loop = asyncio.get_running_loop()
 
         def _call_sync() -> Any:
-            result = agent.chat(content, **_kwargs_for(agent.chat))
+            result = fn(content, **kwargs)
             # Snapshot in *this* worker thread, immediately after the turn
             # produced its result, before the thread returns to the pool and a
             # concurrent turn can overwrite the agent's shared metrics.
             _snapshot()
             return result
 
+        if session_id is not None:
+            return await _hook_worker(_call_sync)
         # Carry the turn's context into the worker so the admission gate's
         # human-wait hook (#5912) reaches a sync agent's approval wait.
         return await loop.run_in_executor(
@@ -6154,6 +6201,7 @@ class WebSocketGateway:
                             await self._send_to_client(
                                 client_id, {"type": EventType.PING.value}
                             )
+                self._expire_idle_hook_sessions(now)
                 # Issue #5153: on the same housekeeping tick, shed the coldest
                 # already-persisted sessions if the resident set is approaching
                 # the cgroup budget — before the kernel OOM-kills the process.
@@ -6163,6 +6211,16 @@ class WebSocketGateway:
                 raise
             except Exception:
                 logger.exception("Liveness heartbeat/reaper iteration failed")
+
+    def _expire_idle_hook_sessions(self, now: float) -> None:
+        """In-memory hook sessions have no client disconnect to close them."""
+        timeout = self.config.session_config.timeout
+        if self._session_store is not None or not timeout:
+            return
+        for sid, session in list(self._sessions.items()):
+            if (_HOOK_SESSION_ID.fullmatch(sid) and now - session.last_activity >= timeout
+                    and not self.is_session_busy(sid)):
+                self.close_session(sid, persist=False)
 
     def _sweep_sessions_under_pressure(self) -> int:
         """Soft-evict the coldest already-persisted live sessions under RSS pressure.
@@ -6919,7 +6977,12 @@ class WebSocketGateway:
             action: ``"agent"`` runs a turn, ``"wake"`` nudges a session.
             auth: Bearer token required on the request (defaults to the
                 gateway ``auth_token``).
-            session_key: Template for the session id.
+            session_key: Template grouping related agent turns. The receipt
+                keeps this label in ``session`` and gives the scoped conversation
+                in ``execution_session_id``. Custom entry points must declare
+                ``session_id`` or provide a channel clone with chat history.
+                Without either capability, only an unkeyed hook may run and
+                its receipt reports ``stateless=True``.
             idempotency_key: Template for the dedup key.
             deliver_to: ``channel:target`` to deliver the reply to.
             message_template / message: Template for the agent message.
@@ -7242,6 +7305,66 @@ class WebSocketGateway:
             self._hook_coalescer = HookCoalescer(_dispatch)
         return self._hook_coalescer
 
+    async def _bound_hook_turn(
+        self, agent: Any, agent_id: str, message: str, sid: str, explicit: bool,
+    ) -> Tuple[Any, bool]:
+        """Dispatch in a scoped conversation. Only successful turns enter history."""
+        from praisonaiagents.session.context import clear_session_context, set_session_context
+
+        # Agent.arun forwards **kwargs to achat, which has no session_id.
+        # A bare **kwargs is not evidence of a session-aware backend.
+        try:
+            param = inspect.signature(self._agent_entrypoint(agent)).parameters.get("session_id")
+        except (TypeError, ValueError):
+            param = None
+        accepts_id = param is not None and param.kind in (
+            inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        clone = getattr(agent, "clone_for_channel", None)
+        if not accepts_id and (not callable(clone) or getattr(agent, "backend", None) is not None):
+            if explicit:
+                raise ValueError("Hook agent cannot bind a session. Use a session-aware agent.")
+            return await self._dispatch_agent_turn(agent, message), False
+
+        token = set_session_context(platform="hook", chat_id=sid)
+        try:
+            if accepts_id:
+                return await self._dispatch_agent_turn(agent, message, session_id=sid), True
+
+            if self._session_store is None:
+                # Mark the session busy before the next cleanup tick can run.
+                session, _ = self.resume_or_create_session(sid, agent_id)
+            else:
+                session, _ = await _hook_worker(self.resume_or_create_session, sid, agent_id)
+            if (
+                session.agent_id != agent_id or session.session_id != sid
+                or session.client_id is not None or session._owner is not None
+                or not session.is_active or self.is_session_busy(sid)
+            ):
+                raise ValueError("Hook session is unavailable")
+            session.mark_executing(True)
+            try:
+                local = await asyncio.to_thread(clone)
+                if local is agent or not hasattr(local, "chat_history"):
+                    raise ValueError("Hook agent cannot isolate session history")
+                if getattr(agent, "user_id", None):
+                    local.user_id = agent.user_id
+                local.chat_history = [
+                    {"role": m.sender_id, "content": m.content} for m in session.get_messages()
+                ]
+                reply = await self._dispatch_agent_turn(local, message)
+                if reply is None:
+                    raise ValueError("Hook agent returned no result")
+                for role, content in (("user", message), ("assistant", str(reply))):
+                    session.add_message(GatewayMessage(content=content, sender_id=role, session_id=sid))
+            finally:
+                session.mark_executing(False)
+            if self._session_store:
+                await _hook_worker(self.close_session, sid)
+            return reply, True
+        finally:
+            clear_session_context(token)
+
     async def _run_hook(
         self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1
     ) -> Dict[str, Any]:
@@ -7330,28 +7453,45 @@ class WebSocketGateway:
                 f"{message}"
             )
 
+        import json
+        from contextlib import nullcontext
+        from praisonaiagents.gateway.hooks import _PLACEHOLDER, render_template
+        from ..bots._admission import AdmissionRejected
+
+        template = hook.session_key or ""
+        if template and (not template.strip() or any(
+            not render_template(m.group(), payload).strip() for m in _PLACEHOLDER.finditer(template)
+        )):
+            return {
+                "ok": False, "client_error": True,
+                "error": "Incomplete hook session key", "session": session_key,
+            }
+
+        # Only configured identity scopes the caller. A payload key cannot
+        # select another hook's conversation or name a WebSocket session.
+        scope = [
+            hook.path, agent_id, hook.metadata.get("tenant_id"),
+            hook.metadata.get("account_id"), hook.metadata.get("_operator"), session_key,
+        ]
+        sid = "hook-" + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
         try:
-            gate = getattr(self, "_admission_gate", None)
-            if gate is not None and getattr(gate, "enabled", False):
-                # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
-                # runs are a distinct inbound surface; route them through the
-                # shared gate so a burst of POST /hooks/<path> requests cannot
-                # exceed max_concurrent_runs and recreate the overload it guards.
-                from ..bots._admission import AdmissionRejected
-                try:
-                    async with gate.admit(session_id=session_key):
-                        reply = await self._dispatch_agent_turn(agent, message)
-                except AdmissionRejected as rej:
-                    return {
-                        "ok": False,
-                        "error": rej.message,
-                        "action": "agent",
-                        "agent": agent_id,
-                        "session": session_key,
-                        "rejected": True,
-                    }
-            else:
-                reply = await self._dispatch_agent_turn(agent, message)
+            if getattr(self, "_turn_lock_map", None) is None:
+                self._turn_lock_map = self._build_turn_lock_map()
+            # Queue before admission so waiting turns don't consume global slots.
+            async with self._turn_lock_map.get(sid):
+                gate = getattr(self, "_admission_gate", None)
+                admission = (
+                    gate.admit(session_id=sid) if getattr(gate, "enabled", False) else nullcontext()
+                )
+                async with admission:
+                    reply, bound = await self._bound_hook_turn(
+                        agent, agent_id, message, sid, bool(template),
+                    )
+        except AdmissionRejected as rej:
+            return {
+                "ok": False, "error": rej.message, "action": "agent", "agent": agent_id,
+                "session": session_key, "rejected": True,
+            }
         except Exception as e:  # noqa: BLE001 - report run failure to caller
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
             return {"ok": False, "error": str(e), "session": session_key}
@@ -7379,6 +7519,7 @@ class WebSocketGateway:
             "agent": agent_id,
             "session": session_key,
             "delivered": delivered,
+            **({"execution_session_id": sid} if bound else {"stateless": True}),
         }
 
     @property
@@ -7649,6 +7790,8 @@ class WebSocketGateway:
                 # Restore session from persisted data
                 if session_data:
                     session = GatewaySession.from_dict(session_data, self.config.session_config.max_messages)
+                elif _HOOK_SESSION_ID.fullmatch(sid):
+                    raise _UnknownSessionAgent("Missing hook session snapshot")
                 else:
                     # Fallback: create new session but restore messages
                     stored_agent_id = getattr(session_data_obj, "agent_id", None)
@@ -7684,6 +7827,8 @@ class WebSocketGateway:
             except _UnknownSessionAgent:
                 raise
             except Exception as e:
+                if _HOOK_SESSION_ID.fullmatch(sid):
+                    raise ValueError("Cannot restore hook session") from e
                 logger.warning(f"Failed to rehydrate session {sid}: {e}. Creating new session.")
         
         # Create new session
@@ -7736,12 +7881,14 @@ class WebSocketGateway:
                 # Save final session state
                 snapshot = session.to_dict()
                 snapshot["is_active"] = False
-                saved = self._session_store.add_message(
-                    session_id=session_id,
-                    role="system",
-                    content="Session closed",
-                    metadata={"session_data": snapshot},
-                )
+                record = {"role": "system", "content": "Session closed", "metadata": {"session_data": snapshot}}
+                # Hooks checkpoint after every turn. Keep one bounded snapshot
+                # instead of appending the full conversation on every event.
+                replace = getattr(self._session_store, "set_chat_history", None)
+                if _HOOK_SESSION_ID.fullmatch(session_id) and callable(replace):
+                    saved = replace(session_id, [record])
+                else:
+                    saved = self._session_store.add_message(session_id=session_id, **record)
                 if saved is False:
                     logger.warning("Failed to persist session state on close; session retained")
                     return False
@@ -8017,6 +8164,8 @@ class WebSocketGateway:
             as the events may not include the full gap if buffer was trimmed.
         """
         replay_events = []
+        if client_id is not None and session_id and _HOOK_SESSION_ID.fullmatch(session_id):
+            raise _SessionNotOwned("Reserved hook session")
         principal = self._client_principals.get(client_id) if client_id else None
         
         # Try to resume existing session
